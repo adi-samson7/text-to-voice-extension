@@ -26,7 +26,7 @@ document.addEventListener('mouseup', (e) => {
 
     setTimeout(() => {
         const selection = window.getSelection();
-        const text = selection.toString().trim();
+        const text = getSelectedText(selection);
 
         if (text && text.length > 0) {
             chrome.storage.sync.get(['isEnabled'], (result) => {
@@ -45,6 +45,63 @@ document.addEventListener('mousedown', (e) => {
         speechSynthesis.cancel();
     }
 });
+
+// The numbers of an ordered list are drawn by the browser and are not part of
+// selection.toString(), so add them back where a selected item starts.
+function getSelectedText(selection) {
+    let text = selection.toString().trim();
+    if (!text) return text;
+
+    const range = selection.getRangeAt(0);
+    const root = range.commonAncestorContainer;
+    const element = root.nodeType === Node.ELEMENT_NODE ? root : root.parentElement;
+    if (!element) return text;
+
+    const items = Array.from(element.querySelectorAll('ol > li'));
+    const enclosing = element.closest('ol > li');
+    if (enclosing) items.unshift(enclosing);
+
+    let cursor = 0;
+    items.forEach((li) => {
+        if (!range.intersectsNode(li) || getComputedStyle(li).listStyleType === 'none') return;
+
+        const selected = document.createRange();
+        selected.selectNodeContents(li);
+        // Selection began partway through this item: don't announce its number
+        if (selected.compareBoundaryPoints(Range.START_TO_START, range) < 0) {
+            const skipped = selected.cloneRange();
+            skipped.setEnd(range.startContainer, range.startOffset);
+            if (skipped.toString().trim()) return;
+            selected.setStart(range.startContainer, range.startOffset);
+        }
+
+        // Locate the item's first few words inside the selected text
+        const words = selected.toString().trim().split(/\s+/).slice(0, 4);
+        if (!words[0]) return;
+        const pattern = new RegExp(words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), 'g');
+        pattern.lastIndex = cursor;
+        const match = pattern.exec(text);
+        if (!match) return;
+
+        const label = `${listNumber(li)}. `;
+        text = text.slice(0, match.index) + label + text.slice(match.index);
+        cursor = match.index + label.length + match[0].length;
+    });
+    return text;
+}
+
+function listNumber(li) {
+    const list = li.parentElement;
+    const siblings = Array.from(list.children).filter(c => c.tagName === 'LI');
+    const step = list.reversed ? -1 : 1;
+    let n = list.hasAttribute('start') ? list.start : (list.reversed ? siblings.length : 1);
+    for (const item of siblings) {
+        if (item.hasAttribute('value')) n = item.value;
+        if (item === li) break;
+        n += step;
+    }
+    return n;
+}
 
 function showPlayButton(selection) {
     removeUI(); 
@@ -127,9 +184,12 @@ function startReading() {
         chrome.i18n.detectLanguage(selectedText, (langData) => {
             const detectedLangCode = langData.languages.length > 0 ? langData.languages[0].language : 'und';
             
-            const wordCount = selectedText.trim().split(/\s+/).length;
-            
-            if (chosenVoice && detectedLangCode !== 'und' && wordCount > 3) {
+            // Only words containing letters count ("7." is not a word)
+            const wordCount = (selectedText.match(/\S*\p{L}\S*/gu) || []).length;
+
+            // Language guesses on short text are often wrong, so only block
+            // when Chrome says the guess is reliable and there is enough text
+            if (chosenVoice && langData.isReliable && detectedLangCode !== 'und' && wordCount > 5) {
                 const voiceBaseLang = chosenVoice.lang.split('-')[0]; 
                 const detectedBaseLang = detectedLangCode.split('-')[0];
 
@@ -161,8 +221,10 @@ function startReading() {
 }
 
 // Speaks selectedText starting at the given character offset, at the current rate.
+// One chunk is spoken at a time; each one starts the next when it ends.
 function speakFrom(offset) {
-    const u = new SpeechSynthesisUtterance(selectedText.slice(offset));
+    const end = chunkEnd(selectedText, offset);
+    const u = new SpeechSynthesisUtterance(selectedText.slice(offset, end));
     if (activeVoice) u.voice = activeVoice;
     u.rate = speechRate;
 
@@ -175,14 +237,18 @@ function speakFrom(offset) {
     };
     // Ignore end events from utterances we replaced (e.g. on speed change)
     u.onend = () => {
-        if (utterance === u) removeUI();
+        if (utterance !== u) return;
+        if (end >= selectedText.length) return removeUI();
+        charOffset = end;
+        // If paused, leave it: Resume restarts from charOffset
+        if (!isPaused) speakFrom(end);
     };
     // Some voices never fire word boundary events. If none arrive shortly after
     // speech starts, estimate the position from time.
     u.onstart = () => {
         if (utterance !== u) return;
         setTimeout(() => {
-            if (utterance === u && !gotBoundary) startEstimator(u, offset, () => gotBoundary);
+            if (utterance === u && !gotBoundary) startEstimator(u, offset, end, () => gotBoundary);
         }, 700);
     };
 
@@ -197,7 +263,7 @@ function speakFrom(offset) {
 const ESTIMATED_CPS = 20;
 
 let estimatorTimer = null;
-function startEstimator(u, offset, hasBoundary) {
+function startEstimator(u, offset, end, hasBoundary) {
     clearEstimator();
     let elapsedMs = 700; // we waited this long before starting
     estimatorTimer = setInterval(() => {
@@ -205,7 +271,7 @@ function startEstimator(u, offset, hasBoundary) {
         if (isPaused || !speechSynthesis.speaking) return;
         elapsedMs += 100;
         let idx = offset + Math.floor((elapsedMs / 1000) * ESTIMATED_CPS * speechRate);
-        idx = Math.min(idx, selectedText.length - 1);
+        idx = Math.min(idx, end - 1);
         while (idx > 0 && !/\s/.test(selectedText[idx - 1])) idx--; // snap to word start
         charOffset = idx;
     }, 100);
@@ -237,6 +303,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function removeUI() {
+    utterance = null; // stops a cancelled chunk from starting the next one
     clearEstimator();
     if (container) {
         container.remove();

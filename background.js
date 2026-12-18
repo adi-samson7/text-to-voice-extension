@@ -2,6 +2,8 @@
 // where content scripts can't run (e.g. Chrome's built-in PDF viewer).
 // Uses the right-click context menu + chrome.tts.
 
+importScripts('chunk.js');
+
 const READ_ID = 'tts-read-selection';
 const PAUSE_ID = 'tts-pause';
 const STOP_ID = 'tts-stop';
@@ -60,16 +62,24 @@ function setPausedUI(paused) {
     chrome.contextMenus.update(PAUSE_ID, { title: paused ? '▶ Resume' : '⏸ Pause' });
 }
 
-// Speak currentText from `offset` at `rate`.
+// Speak currentText from `offset` at `rate`, one chunk at a time.
+let session = 0; // lets events from replaced or stopped speech be ignored
+
 function speakFrom(offset, rate) {
+    const mySession = ++session;
     chrome.storage.sync.get(['selectedVoice'], (result) => {
+        if (mySession !== session) return;
         chrome.tts.stop();
         charOffset = offset;
+        const end = chunkEnd(currentText, offset);
         const options = {
             rate,
             onEvent: (event) => {
+                if (mySession !== session) return;
                 if (event.type === 'word' && typeof event.charIndex === 'number') {
                     charOffset = offset + event.charIndex;
+                } else if (event.type === 'end' && end < currentText.length) {
+                    speakFrom(end, rate);
                 } else if (event.type === 'end' || event.type === 'error') {
                     isSpeaking = false;
                     setPausedUI(false);
@@ -79,7 +89,7 @@ function speakFrom(offset, rate) {
         if (result.selectedVoice) options.voiceName = result.selectedVoice;
         isSpeaking = true;
         setPausedUI(false);
-        chrome.tts.speak(currentText.slice(offset), options);
+        chrome.tts.speak(currentText.slice(offset, end), options);
     });
 }
 
@@ -90,6 +100,7 @@ chrome.contextMenus.onClicked.addListener((info) => {
     const id = String(info.menuItemId);
 
     if (id === STOP_ID) {
+        session++;
         chrome.tts.stop();
         isSpeaking = false;
         setPausedUI(false);

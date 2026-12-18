@@ -64,6 +64,7 @@ Click the extension icon to open the settings popup.
 | --- | --- |
 | `manifest.json` | Manifest V3 configuration, permissions (`activeTab`, `storage`, `contextMenus`, `tts`), content script and service worker registration. |
 | `content.js` | Runs on every page. Detects selections, shows the floating controls, and speaks via the Web Speech API (`speechSynthesis`). |
+| `chunk.js` | Splits long text into short pieces, used by both `content.js` and `background.js`. |
 | `styles.css` | Styles for the floating control bar. |
 | `background.js` | Service worker. Builds the right-click menu and speaks via the `chrome.tts` API, which works in the PDF viewer. |
 | `popup.html` / `popup.js` / `popup.css` | The settings popup (on/off, language, voice). |
@@ -85,7 +86,7 @@ Selected text is only passed to your browser's speech engine. Depending on the v
 ## Known limitations
 
 - **No floating bar in Chrome's PDF viewer.** This is a Chrome restriction, so the right-click menu is used there.
-- **Network voices stop on long text.** Chrome's Google voices can cut off after roughly 15 seconds of continuous speech. Locally installed voices do not have this problem.
+- **Short gaps on long text.** Chrome can cut off long speech, so the text is read in pieces of up to 180 characters. You may hear a brief pause between them.
 - **Speed changes restart the sentence position.** Rate cannot change mid-utterance, so the speech restarts from the last known word. Voices that do not report word positions use an estimate, so the restart point can be slightly off.
 - **Selections in form fields** (inputs and textareas) may not trigger the floating bar on every site.
 - **Chrome only.** Other Chromium browsers may work but are untested.
